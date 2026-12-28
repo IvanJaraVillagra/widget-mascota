@@ -338,6 +338,37 @@ function rutaFoto() {
   return fm.joinPath(fm.documentsDirectory(), CLAVE + "-foto.png")
 }
 
+// El widget puede mostrar por un rato la vista de veterinarias
+const DURA_VISTA = 2 * 60000
+const VET_CERCA = "veterinaria cerca de mí"
+const VET_URGENCIA = "veterinaria urgencia 24 horas cerca de mí"
+
+function rutaVista() {
+  const fm = FileManager.local()
+  return fm.joinPath(fm.documentsDirectory(), CLAVE + "-vista.txt")
+}
+
+function cambiarVista(abierta) {
+  FileManager.local().writeString(rutaVista(), abierta ? String(Date.now()) : "0")
+}
+
+// Hora en que se cierra la vista de veterinarias, o 0 si no está abierta
+function cierreVista() {
+  const fm = FileManager.local()
+  if (!fm.fileExists(rutaVista())) return 0
+  const cierre = Number(fm.readString(rutaVista())) + DURA_VISTA
+  return cierre > Date.now() ? cierre : 0
+}
+
+function urlMapa(busqueda) {
+  return "https://www.google.com/maps/search/?api=1&query=" + encodeURIComponent(busqueda)
+}
+
+function urlWhatsApp(nombre, quien, fecha) {
+  const texto = MASCOTA + " ya comió 🐶 " + nombre + ", " + hhmm(fecha) + ", le dio " + quien
+  return "whatsapp://send?phone=" + ajuste("moka-whatsapp") + "&text=" + encodeURIComponent(texto)
+}
+
 function enlace(accion, id) {
   const base = URLScheme.forRunningScript()
   const union = base.includes("?") ? "&" : "?"
@@ -417,10 +448,24 @@ function ponerFila(donde, g) {
   f.addText(TIPOS[g.cfg.tipo].icono).font = Font.systemFont(13)
   ponerTexto(f, g.nombre, Font.semiboldSystemFont(13), "texto")
   f.addSpacer()
-  ponerTexto(f, e.texto, Font.mediumSystemFont(12), e.clase === "pendiente" ? "acento" : e.clase)
+  // Media hora para avisar por WhatsApp lo que se registró en este iPhone
+  const quien = ajuste("moka-nombre") || "alguien"
+  const avisable = e.hecho && ajuste("moka-whatsapp") && g.cfgUltimo.por === quien && new Date() - e.hecho < 30 * 60000
+  ponerTexto(f, avisable ? "✅ " + hhmm(e.hecho) : e.texto, Font.mediumSystemFont(12), e.clase === "pendiente" ? "acento" : e.clase)
+  if (avisable) {
+    const b = f.addStack()
+    b.setPadding(3, 8, 3, 8)
+    b.cornerRadius = 9
+    b.backgroundColor = color("listo")
+    b.url = urlWhatsApp(g.nombre, quien, e.hecho)
+    const t = b.addText("💬 Avisar")
+    t.font = Font.boldSystemFont(11)
+    t.lineLimit = 1
+    t.textColor = Color.dynamic(new Color("#FFFFFF"), new Color("#1E1611"))
+  }
 
-  // Sin WhatsApp se registra dentro del widget; con WhatsApp hay que abrir la app
-  if (registrable && !ajuste("moka-whatsapp") && typeof f.setAction === "function") {
+  // La comida se registra sin salir del widget (iOS 17 o superior)
+  if (registrable && typeof f.setAction === "function") {
     f.setAction("Registrar " + g.nombre, { id: "dar:" + g.id })
   } else {
     f.url = enlace(registrable ? "dar" : "item", g.id)
@@ -485,7 +530,8 @@ function armarWidget(grupos, familia) {
     b.centerAlignContent()
     b.cornerRadius = 12
     b.backgroundColor = color("acento")
-    b.url = enlace(accion)
+    if (accion === "vet" && typeof b.setAction === "function") b.setAction("Veterinarias", { id: "vet" })
+    else b.url = enlace(accion)
     const t = b.addText(texto)
     t.font = Font.boldSystemFont(11)
     t.lineLimit = 1
@@ -503,6 +549,47 @@ function armarWidget(grupos, familia) {
     ponerTexto(filas, "Toca + Agregar para partir", Font.systemFont(12), "suave")
   }
   items.slice(0, max).forEach(g => ponerFila(filas, g))
+  return w
+}
+
+function armarVeterinarias() {
+  const w = new ListWidget()
+  ponerFondo(w)
+  w.setPadding(12, 14, 12, 14)
+  w.refreshAfterDate = new Date(cierreVista() || Date.now())
+  const boton = (fila, texto, fondo, letra) => {
+    const b = fila.addStack()
+    b.centerAlignContent()
+    b.setPadding(9, 6, 9, 6)
+    b.cornerRadius = 12
+    b.backgroundColor = color(fondo)
+    b.addSpacer()
+    const t = b.addText(texto)
+    t.font = Font.boldSystemFont(13)
+    t.lineLimit = 1
+    t.minimumScaleFactor = 0.7
+    t.textColor = letra
+    b.addSpacer()
+    return b
+  }
+  const contraste = Color.dynamic(new Color("#FFFFFF"), new Color("#1E1611"))
+  const cabeza = w.addStack()
+  cabeza.centerAlignContent()
+  cabeza.spacing = 8
+  ponerFoto(cabeza, 34)
+  const textos = cabeza.addStack()
+  textos.layoutVertically()
+  ponerTexto(textos, "Veterinarias cerca de ti", Font.boldSystemFont(15), "texto")
+  ponerTexto(textos, "Llama antes de ir", Font.systemFont(11), "suave")
+  cabeza.addSpacer()
+  w.addSpacer(10)
+  const fila = w.addStack()
+  fila.spacing = 8
+  boton(fila, "📍 Más cercanas", "acento", contraste).url = urlMapa(VET_CERCA)
+  boton(fila, "🚨 Urgencia 24 h", "alerta", contraste).url = urlMapa(VET_URGENCIA)
+  w.addSpacer(8)
+  const pie = w.addStack()
+  boton(pie, "Volver", "boton", color("texto")).setAction("Volver", { id: "volver" })
   return w
 }
 
@@ -726,10 +813,8 @@ async function editar(g) {
 // ---------- Acciones ----------
 
 function abrirWhatsApp(nombre, quien, fecha) {
-  const numero = ajuste("moka-whatsapp")
-  if (!numero) return false
-  const texto = MASCOTA + " ya comió 🐶 " + nombre + ", " + hhmm(fecha) + ", le dio " + quien
-  Safari.open("whatsapp://send?phone=" + numero + "&text=" + encodeURIComponent(texto))
+  if (!ajuste("moka-whatsapp")) return false
+  Safari.open(urlWhatsApp(nombre, quien, fecha))
   return true
 }
 
@@ -766,11 +851,11 @@ async function marcarCuidado(lista, g) {
 // Google Maps usa la ubicación actual del iPhone
 async function buscarVeterinaria() {
   const busqueda = await elegir("🏥 Veterinarias cerca de ti", "Se abre Google Maps. Llama antes de ir para confirmar que atiendan.", [
-    { t: "Ver las más cercanas", v: "veterinaria cerca de mí" },
-    { t: "Urgencia 24 horas", v: "veterinaria urgencia 24 horas cerca de mí" }
+    { t: "Ver las más cercanas", v: VET_CERCA },
+    { t: "Urgencia 24 horas", v: VET_URGENCIA }
   ])
   if (!busqueda) return
-  Safari.open("https://www.google.com/maps/search/?api=1&query=" + encodeURIComponent(busqueda))
+  Safari.open(urlMapa(busqueda))
 }
 
 async function menuItem(lista, id) {
@@ -875,8 +960,11 @@ async function menu(lista) {
 // ---------- Inicio ----------
 
 async function enWidget() {
-  const lista = await buscarLista()
   const accion = args.widgetAction
+  if (accion && accion.id === "vet") cambiarVista(true)
+  if (accion && accion.id === "volver") cambiarVista(false)
+  if (config.widgetFamily !== "small" && cierreVista()) return armarVeterinarias()
+  const lista = await buscarLista()
   let grupos = await cargar(lista)
   if (accion && String(accion.id).startsWith("dar:")) {
     const g = grupos.find(x => x.id === accion.id.slice(4))
