@@ -461,7 +461,7 @@ function armarWidget(grupos, familia) {
 
   const lado = cuerpo.addStack()
   lado.layoutVertically()
-  lado.size = new Size(84, 0)
+  lado.size = new Size(96, 0)
   lado.spacing = 4
   const centrar = poner => {
     const s = lado.addStack()
@@ -477,17 +477,23 @@ function armarWidget(grupos, familia) {
   const frase = items.length > max ? "y " + (items.length - max) + " más" : resumen(items)
   if (frase) centrar(s => ponerTexto(s, frase, Font.systemFont(10), "suave"))
   // Ancho fijo y una sola línea para que el texto no se corte
-  const b = lado.addStack()
-  b.size = new Size(84, 24)
-  b.centerAlignContent()
-  b.cornerRadius = 12
-  b.backgroundColor = color("acento")
-  b.url = enlace("agregar")
-  const t = b.addText("+ Agregar")
-  t.font = Font.boldSystemFont(12)
-  t.lineLimit = 1
-  t.minimumScaleFactor = 0.7
-  t.textColor = Color.dynamic(new Color("#FFFFFF"), new Color("#1E1611"))
+  const botones = lado.addStack()
+  botones.spacing = 4
+  const boton = (texto, ancho, accion) => {
+    const b = botones.addStack()
+    b.size = new Size(ancho, 24)
+    b.centerAlignContent()
+    b.cornerRadius = 12
+    b.backgroundColor = color("acento")
+    b.url = enlace(accion)
+    const t = b.addText(texto)
+    t.font = Font.boldSystemFont(11)
+    t.lineLimit = 1
+    t.minimumScaleFactor = 0.7
+    t.textColor = Color.dynamic(new Color("#FFFFFF"), new Color("#1E1611"))
+  }
+  boton("+ Agregar", 66, "agregar")
+  boton("🏥", 26, "vet")
 
   const filas = cuerpo.addStack()
   filas.layoutVertically()
@@ -757,6 +763,16 @@ async function marcarCuidado(lista, g) {
   await avisar("Registrado 🐾", g.nombre + "\n" + proxima)
 }
 
+// Google Maps usa la ubicación actual del iPhone
+async function buscarVeterinaria() {
+  const busqueda = await elegir("🏥 Veterinarias cerca de ti", "Se abre Google Maps. Llama antes de ir para confirmar que atiendan.", [
+    { t: "Ver las más cercanas", v: "veterinaria cerca de mí" },
+    { t: "Urgencia 24 horas", v: "veterinaria urgencia 24 horas cerca de mí" }
+  ])
+  if (!busqueda) return
+  Safari.open("https://www.google.com/maps/search/?api=1&query=" + encodeURIComponent(busqueda))
+}
+
 async function menuItem(lista, id) {
   const g = (await cargar(lista)).find(x => x.id === id)
   if (!g) return await avisar("No lo encontré", "Puede que se haya eliminado.")
@@ -844,11 +860,13 @@ async function menu(lista) {
     t: TIPOS[g.cfg.tipo].icono + " " + g.nombre + ": " + g.estado.texto, v: g.id
   }))
   opciones.push({ t: "➕ Agregar", v: "+agregar" })
+  opciones.push({ t: "🏥 Veterinarias cerca", v: "+vet" })
   opciones.push({ t: "⚙️ Ajustes", v: "+ajustes" })
   opciones.push({ t: "👀 Ver el widget", v: "+ver" })
   const que = await elegir("🐶 " + MASCOTA, resumen(items), opciones)
   if (!que) return
   if (que === "+agregar") await agregar(lista)
+  else if (que === "+vet") await buscarVeterinaria()
   else if (que === "+ajustes") await ajustes()
   else if (que === "+ver") await armarWidget(await cargar(lista), "medium").presentMedium()
   else await menuItem(lista, que)
@@ -877,8 +895,10 @@ async function enWidget() {
 }
 
 async function enApp() {
-  const lista = await buscarLista()
   const q = args.queryParameters || {}
+  // Va primero para que funcione aunque falle la lista
+  if (q.accion === "vet") return await buscarVeterinaria()
+  const lista = await buscarLista()
   if (q.accion === "dar") await darComida(lista, q.id)
   else if (q.accion === "item") await menuItem(lista, q.id)
   else if (q.accion === "agregar") await agregar(lista)
