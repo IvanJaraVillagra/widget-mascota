@@ -154,6 +154,32 @@ function siguienteFecha(cfg, hecho) {
   return aLaHoraDeAviso(sumar(hecho, cfg.cada, cfg.unidad))
 }
 
+// Quién dio la última comida. Si los dos la marcaron el mismo día, vale la primera.
+// También se mira la copia que guarda el recordatorio siguiente: si los dos iPhone
+// marcan el mismo recordatorio sin haberse sincronizado, uno borra el nombre del otro.
+function registroComida(g) {
+  const todos = []
+  for (const r of g.hechos) {
+    const cfg = leerCfg(r)
+    if (cfg.tipo === "comida" && !cfg.baja) todos.push({ fecha: fechaHecho(r, cfg), por: cfg.por || "" })
+  }
+  for (const r of g.pendientes) {
+    const cfg = leerCfg(r)
+    if (cfg.tipo === "comida" && cfg.previo) todos.push({ fecha: new Date(cfg.previo.hecho), por: cfg.previo.por || "" })
+  }
+  let mejor = null
+  for (const x of todos) {
+    const d = mejor ? diaMoka(x.fecha) - diaMoka(mejor.fecha) : 1
+    if (d > 0 || (d === 0 && x.fecha < mejor.fecha)) mejor = x
+  }
+  return mejor
+}
+
+function conPrevio(cfg, registro) {
+  if (cfg.tipo !== "comida" || !registro) return cfg
+  return Object.assign({}, cfg, { previo: { hecho: registro.fecha.toISOString(), por: registro.por } })
+}
+
 // Un grupo por cosa que recordar: lo pendiente y lo ultimo hecho
 async function leerGrupos(lista) {
   const ahora = new Date()
@@ -163,7 +189,7 @@ async function leerGrupos(lista) {
   const hechos = await Reminder.completedBetween(desde, hasta, [lista])
   const mapa = {}
   const grupo = id => {
-    if (!mapa[id]) mapa[id] = { id: id, pendientes: [], ultimo: null }
+    if (!mapa[id]) mapa[id] = { id: id, pendientes: [], hechos: [], ultimo: null }
     return mapa[id]
   }
   const esPrueba = r => r.title.startsWith("PRUEBA")
@@ -173,6 +199,7 @@ async function leerGrupos(lista) {
   for (const r of hechos) {
     if (esPrueba(r) || !r.completionDate) continue
     const g = grupo(leerCfg(r).id)
+    g.hechos.push(r)
     if (!g.ultimo || r.completionDate > g.ultimo.completionDate) g.ultimo = r
   }
   const grupos = []
@@ -181,7 +208,11 @@ async function leerGrupos(lista) {
       const d = (a.dueDate || 0) - (b.dueDate || 0)
       return d !== 0 ? d : (a.identifier < b.identifier ? -1 : 1)
     })
-    g.pendiente = g.pendientes[0] || null
+    g.registro = registroComida(g)
+    g.comioHoy = !!g.registro && +diaMoka(g.registro.fecha) === +diaMoka(ahora)
+    // Si ya comió, lo de hoy que siga pendiente es algo que falta sincronizar
+    const futuros = g.pendientes.filter(r => r.dueDate && diaMoka(r.dueDate) > diaMoka(ahora))
+    g.pendiente = (g.comioHoy && futuros[0]) || g.pendientes[0] || null
     const base = g.pendiente || g.ultimo
     g.cfg = leerCfg(base)
     g.nombre = base.title
@@ -199,11 +230,18 @@ async function ordenar(lista) {
   const hoy = diaMoka(ahora)
   let cambios = false
   for (const g of await leerGrupos(lista)) {
-    for (const sobra of g.pendientes.slice(1)) {
-      sobra.remove()
+    const r = g.pendiente
+    // Lo de hoy no se borra si ya comió: puede ser el registro del otro iPhone en camino
+    const sobras = g.pendientes.filter(x => x !== r && !(g.comioHoy && x.dueDate && +diaMoka(x.dueDate) === +hoy))
+    if (sobras.length) {
+      if (g.registro && g.cfg.tipo === "comida") {
+        g.cfg = conPrevio(g.cfg, g.registro)
+        escribirCfg(r, g.cfg)
+        r.save()
+      }
+      sobras.forEach(x => x.remove())
       cambios = true
     }
-    const r = g.pendiente
     if (r && g.cfg.tipo === "comida" && r.dueDate && diaMoka(r.dueDate) < hoy) {
       r.dueDate = horaEnDia(hoy, g.cfg.hora)
       r.save()
@@ -214,7 +252,7 @@ async function ordenar(lista) {
     if (!r && reposo && (g.cfg.cada || g.cfg.tipo === "comida")) {
       let vence = siguienteFecha(g.cfg, fechaHecho(g.ultimo, g.cfg))
       if (g.cfg.tipo === "comida" && diaMoka(vence) < hoy) vence = horaEnDia(hoy, g.cfg.hora)
-      crearRecordatorio(lista, g.nombre, g.cfg, vence)
+      crearRecordatorio(lista, g.nombre, conPrevio(g.cfg, g.registro), vence)
       cambios = true
     }
   }
@@ -233,12 +271,17 @@ function completar(lista, g, fecha, quien) {
   r.isCompleted = true
   r.save()
   if (cfg.cada || cfg.tipo === "comida") {
-    crearRecordatorio(lista, g.nombre, g.cfg, siguienteFecha(g.cfg, fecha))
+    crearRecordatorio(lista, g.nombre, conPrevio(g.cfg, { fecha: fecha, por: quien }), siguienteFecha(g.cfg, fecha))
   }
 }
 
 function deshacer(g) {
   g.pendientes.forEach(r => r.remove())
+  if (g.cfg.tipo === "comida") {
+    // Si quedó marcada dos veces el mismo día, se deshacen las dos
+    const dia = +diaMoka(fechaHecho(g.ultimo, g.cfgUltimo))
+    g.hechos.filter(r => r !== g.ultimo && +diaMoka(fechaHecho(r, leerCfg(r))) === dia).forEach(r => r.remove())
+  }
   escribirCfg(g.ultimo, sinHecho(g.cfgUltimo))
   g.ultimo.isCompleted = false
   g.ultimo.save()
@@ -250,14 +293,13 @@ function estado(g) {
   const ahora = new Date()
   const hoy = diaMoka(ahora)
   const vence = g.pendiente ? g.pendiente.dueDate : null
-  const hecho = g.ultimo && !g.cfgUltimo.baja ? fechaHecho(g.ultimo, g.cfgUltimo) : null
-  const por = g.cfgUltimo && g.cfgUltimo.por ? " " + g.cfgUltimo.por : ""
 
   if (g.cfg.tipo === "comida") {
-    const tocaHoy = vence && diaMoka(vence) <= hoy
-    if (!tocaHoy && hecho && +diaMoka(hecho) === +hoy) {
-      return { clase: "listo", texto: "✅ " + hhmm(hecho) + por, hecho: hecho, orden: 1 }
+    if (g.comioHoy) {
+      const x = g.registro
+      return { clase: "listo", texto: "✅ " + hhmm(x.fecha) + (x.por ? " " + x.por : ""), hecho: x.fecha, orden: 1 }
     }
+    const tocaHoy = vence && diaMoka(vence) <= hoy
     if (tocaHoy) {
       const tarde = ahora - vence > 30 * 60000
       return { clase: tarde ? "alerta" : "pendiente", texto: (tarde ? "sin marcar " : "") + g.cfg.hora, orden: 1 }
@@ -445,19 +487,26 @@ function ponerFila(donde, g) {
   f.spacing = 6
   const registrable = g.cfg.tipo === "comida" && (e.clase === "pendiente" || e.clase === "alerta")
   if (registrable) f.backgroundColor = color("boton")
-  f.addText(TIPOS[g.cfg.tipo].icono).font = Font.systemFont(13)
-  ponerTexto(f, g.nombre, Font.semiboldSystemFont(13), "texto")
-  f.addSpacer()
   // Media hora para avisar por WhatsApp lo que se registró en este iPhone
   const quien = ajuste("moka-nombre") || "alguien"
-  const avisable = e.hecho && ajuste("moka-whatsapp") && g.cfgUltimo.por === quien && new Date() - e.hecho < 30 * 60000
-  ponerTexto(f, avisable ? "✅ " + hhmm(e.hecho) : e.texto, Font.mediumSystemFont(12), e.clase === "pendiente" ? "acento" : e.clase)
+  const avisable = e.hecho && ajuste("moka-whatsapp") && g.registro.por === quien && new Date() - e.hecho < 30 * 60000
+  // Con el botón Avisar, el enlace de la fila va en su propio bloque: si envuelve
+  // también al botón, el iPhone abre el de la fila y nunca llega a WhatsApp
+  const info = avisable ? f.addStack() : f
+  if (avisable) {
+    info.centerAlignContent()
+    info.spacing = 6
+  }
+  info.addText(TIPOS[g.cfg.tipo].icono).font = Font.systemFont(13)
+  ponerTexto(info, g.nombre, Font.semiboldSystemFont(13), "texto")
+  info.addSpacer()
+  ponerTexto(info, avisable ? "✅ " + hhmm(e.hecho) : e.texto, Font.mediumSystemFont(12), e.clase === "pendiente" ? "acento" : e.clase)
   if (avisable) {
     const b = f.addStack()
     b.setPadding(3, 8, 3, 8)
     b.cornerRadius = 9
     b.backgroundColor = color("listo")
-    b.url = urlWhatsApp(g.nombre, quien, e.hecho)
+    b.url = enlace("avisar", g.id)
     const t = b.addText("💬 Avisar")
     t.font = Font.boldSystemFont(11)
     t.lineLimit = 1
@@ -468,7 +517,7 @@ function ponerFila(donde, g) {
   if (registrable && typeof f.setAction === "function") {
     f.setAction("Registrar " + g.nombre, { id: "dar:" + g.id })
   } else {
-    f.url = enlace(registrable ? "dar" : "item", g.id)
+    info.url = enlace(registrable ? "dar" : "item", g.id)
   }
 }
 
@@ -834,6 +883,16 @@ async function darComida(lista, id) {
   }
 }
 
+// Botón Avisar del widget: solo abre WhatsApp, nunca registra
+async function avisarComida(lista, id) {
+  const g = (await leerGrupos(lista)).find(x => x.id === id)
+  if (!g || !g.comioHoy) return await avisar("Nada que avisar", "Esa comida no está registrada hoy.")
+  const x = g.registro
+  if (!abrirWhatsApp(g.nombre, x.por || "alguien", x.fecha)) {
+    await avisar("WhatsApp desactivado", "Actívalo en Ajustes para poder avisar.")
+  }
+}
+
 async function marcarCuidado(lista, g) {
   const ahora = new Date()
   const cuando = await elegir("¿Cuándo se hizo?", g.nombre, [
@@ -865,7 +924,10 @@ async function menuItem(lista, id) {
   const opciones = []
   const comidaLista = g.cfg.tipo === "comida" && e.clase === "listo"
   if (g.pendiente && !comidaLista) opciones.push({ t: "Marcar como hecho", v: "hecho" })
-  if (g.ultimo && !g.cfgUltimo.baja && new Date() - g.ultimo.completionDate < 2 * 86400000) {
+  // Lo que aún no termina de sincronizar no se puede deshacer desde aquí
+  const completo = g.cfg.tipo !== "comida" || (g.ultimo && g.registro &&
+    +diaMoka(fechaHecho(g.ultimo, g.cfgUltimo)) === +diaMoka(g.registro.fecha))
+  if (completo && g.ultimo && !g.cfgUltimo.baja && new Date() - g.ultimo.completionDate < 2 * 86400000) {
     opciones.push({ t: "Deshacer el último registro", v: "deshacer" })
   }
   if (g.pendiente) {
@@ -888,6 +950,7 @@ async function menuItem(lista, id) {
       { t: "Sí, eliminar", v: true, peligro: true }
     ])
     if (!seguro) return
+    g.pendientes.filter(r => r !== g.pendiente).forEach(r => r.remove())
     escribirCfg(g.pendiente, Object.assign({}, g.cfg, { baja: true }))
     g.pendiente.isCompleted = true
     g.pendiente.save()
@@ -988,6 +1051,7 @@ async function enApp() {
   if (q.accion === "vet") return await buscarVeterinaria()
   const lista = await buscarLista()
   if (q.accion === "dar") await darComida(lista, q.id)
+  else if (q.accion === "avisar") await avisarComida(lista, q.id)
   else if (q.accion === "item") await menuItem(lista, q.id)
   else if (q.accion === "agregar") await agregar(lista)
   else await menu(lista)
