@@ -402,6 +402,28 @@ function cierreVista() {
   return cierre > Date.now() ? cierre : 0
 }
 
+// Comida que espera confirmación en el widget de este iPhone
+const DURA_CONFIRMAR = 2 * 60000
+
+function rutaConfirmar() {
+  const fm = FileManager.local()
+  return fm.joinPath(fm.documentsDirectory(), CLAVE + "-confirmar.txt")
+}
+
+function pedirConfirmar(id) {
+  FileManager.local().writeString(rutaConfirmar(), id ? Date.now() + " " + id : "")
+}
+
+// La comida por confirmar y la hora en que caduca la pregunta, o null
+function porConfirmar() {
+  const fm = FileManager.local()
+  if (!fm.fileExists(rutaConfirmar())) return null
+  const m = fm.readString(rutaConfirmar()).match(/^(\d+) (.+)$/)
+  if (!m) return null
+  const cierre = Number(m[1]) + DURA_CONFIRMAR
+  return cierre > Date.now() ? { id: m[2], cierre: cierre } : null
+}
+
 function urlMapa(busqueda) {
   return "https://www.google.com/maps/search/?api=1&query=" + encodeURIComponent(busqueda)
 }
@@ -478,6 +500,26 @@ function ponerFoto(donde, lado) {
   i.borderColor = color("acento")
 }
 
+// Primer toque: la fila pregunta. Solo "Ya comió" registra
+function ponerPregunta(f, g) {
+  ponerTexto(f, "¿" + g.nombre + "?", Font.semiboldSystemFont(13), "texto")
+  f.addSpacer()
+  const boton = (texto, fondo, letra, titulo, id) => {
+    const b = f.addStack()
+    b.setPadding(3, 9, 3, 9)
+    b.cornerRadius = 9
+    b.backgroundColor = color(fondo)
+    b.setAction(titulo, { id: id })
+    const t = b.addText(texto)
+    t.font = Font.boldSystemFont(12)
+    t.lineLimit = 1
+    t.minimumScaleFactor = 0.7
+    t.textColor = letra
+  }
+  boton("Ya comió", "listo", Color.dynamic(new Color("#FFFFFF"), new Color("#1E1611")), "Confirmar " + g.nombre, "si:" + g.id)
+  boton("No", "fondo1", color("texto"), "Cancelar", "no")
+}
+
 function ponerFila(donde, g) {
   const e = g.estado
   const f = donde.addStack()
@@ -487,6 +529,8 @@ function ponerFila(donde, g) {
   f.spacing = 6
   const registrable = g.cfg.tipo === "comida" && (e.clase === "pendiente" || e.clase === "alerta")
   if (registrable) f.backgroundColor = color("boton")
+  const espera = registrable && porConfirmar()
+  if (espera && espera.id === g.id) return ponerPregunta(f, g)
   // Media hora para avisar por WhatsApp lo que se registró en este iPhone
   const quien = ajuste("moka-nombre") || "alguien"
   const avisable = e.hecho && ajuste("moka-whatsapp") && g.registro.por === quien && new Date() - e.hecho < 30 * 60000
@@ -532,7 +576,8 @@ function armarWidget(grupos, familia) {
   const items = visibles(grupos)
   const w = new ListWidget()
   ponerFondo(w)
-  w.refreshAfterDate = new Date(Date.now() + 10 * 60000)
+  const espera = porConfirmar()
+  w.refreshAfterDate = new Date(espera ? espera.cierre : Date.now() + 10 * 60000)
 
   if (familia === "small") {
     w.setPadding(12, 12, 12, 12)
@@ -883,6 +928,15 @@ async function darComida(lista, id) {
   }
 }
 
+// Toque en la fila cuando el widget no admite botones (antes de iOS 17)
+async function confirmarComida(lista, id) {
+  const g = (await cargar(lista)).find(x => x.id === id)
+  if (g && estado(g).clase !== "listo") {
+    if (!await elegir("¿" + MASCOTA + " ya comió?", g.nombre, [{ t: "Sí, ya comió", v: true }])) return
+  }
+  await darComida(lista, id)
+}
+
 // Botón Avisar del widget: solo abre WhatsApp, nunca registra
 async function avisarComida(lista, id) {
   const g = (await leerGrupos(lista)).find(x => x.id === id)
@@ -1029,8 +1083,16 @@ async function enWidget() {
   if (config.widgetFamily !== "small" && cierreVista()) return armarVeterinarias()
   const lista = await buscarLista()
   let grupos = await cargar(lista)
-  if (accion && String(accion.id).startsWith("dar:")) {
-    const g = grupos.find(x => x.id === accion.id.slice(4))
+  const toque = accion ? String(accion.id) : ""
+  if (toque === "no") pedirConfirmar(null)
+  if (toque.startsWith("dar:")) pedirConfirmar(toque.slice(4))
+  if (toque.startsWith("si:")) {
+    const id = toque.slice(3)
+    const espera = porConfirmar()
+    const vigente = espera && espera.id === id
+    // Si la pregunta quedó vieja en pantalla, se vuelve a preguntar
+    pedirConfirmar(vigente ? null : id)
+    const g = vigente && grupos.find(x => x.id === id)
     // Si el otro ya lo registro, no se hace nada y el widget muestra quien fue
     if (g && g.pendiente && estado(g).clase !== "listo" && diaMoka(g.pendiente.dueDate) <= diaMoka(new Date())) {
       completar(lista, g, new Date(), ajuste("moka-nombre") || "alguien")
@@ -1050,7 +1112,7 @@ async function enApp() {
   // Va primero para que funcione aunque falle la lista
   if (q.accion === "vet") return await buscarVeterinaria()
   const lista = await buscarLista()
-  if (q.accion === "dar") await darComida(lista, q.id)
+  if (q.accion === "dar") await confirmarComida(lista, q.id)
   else if (q.accion === "avisar") await avisarComida(lista, q.id)
   else if (q.accion === "item") await menuItem(lista, q.id)
   else if (q.accion === "agregar") await agregar(lista)
