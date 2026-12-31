@@ -192,12 +192,12 @@ async function leerGrupos(lista) {
     if (!mapa[id]) mapa[id] = { id: id, pendientes: [], hechos: [], ultimo: null }
     return mapa[id]
   }
-  const esPrueba = r => r.title.startsWith("PRUEBA")
+  const aparte = r => r.title.startsWith("PRUEBA") || leerCfg(r).snack
   for (const r of pendientes) {
-    if (!esPrueba(r)) grupo(leerCfg(r).id).pendientes.push(r)
+    if (!aparte(r)) grupo(leerCfg(r).id).pendientes.push(r)
   }
   for (const r of hechos) {
-    if (esPrueba(r) || !r.completionDate) continue
+    if (aparte(r) || !r.completionDate) continue
     const g = grupo(leerCfg(r).id)
     g.hechos.push(r)
     if (!g.ultimo || r.completionDate > g.ultimo.completionDate) g.ultimo = r
@@ -285,6 +285,52 @@ function deshacer(g) {
   escribirCfg(g.ultimo, sinHecho(g.cfgUltimo))
   g.ultimo.isCompleted = false
   g.ultimo.save()
+}
+
+// ---------- Snacks ----------
+
+// Cada snack es su propio recordatorio ya completado. Así, si los dos iPhone suman
+// sin haberse sincronizado, ninguno pisa al otro y se cuentan los dos.
+async function leerSnacks(lista) {
+  const ahora = new Date()
+  const hechos = await Reminder.completedBetween(sumar(ahora, -60, "dia"), sumar(ahora, 1, "dia"), [lista])
+  return hechos.filter(r => leerCfg(r).snack)
+}
+
+async function contarSnacks(lista) {
+  const hoy = +diaMoka(new Date())
+  return (await leerSnacks(lista)).filter(r => +diaMoka(fechaHecho(r, leerCfg(r))) === hoy).length
+}
+
+async function sumarSnack(lista) {
+  const ahora = new Date()
+  // Solo importa el número de hoy: se borran los de antes de ayer para no llenar la lista
+  const ayer = sumar(diaMoka(ahora), -1, "dia")
+  for (const r of await leerSnacks(lista)) {
+    if (diaMoka(fechaHecho(r, leerCfg(r))) < ayer) r.remove()
+  }
+  // "baja" hace que un iPhone con la versión anterior lo ignore en vez de mostrarlo
+  const cfg = { id: "snack", tipo: "otro", cada: 0, unidad: "dia", snack: true, baja: true, hecho: ahora.toISOString() }
+  const r = new Reminder()
+  r.calendar = lista
+  r.title = "Snack"
+  r.notes = "Snack contado por el widget\n#moka " + JSON.stringify(cfg)
+  r.isCompleted = true
+  r.save()
+}
+
+function rutaSnack() {
+  const fm = FileManager.local()
+  return fm.joinPath(fm.documentsDirectory(), CLAVE + "-snack.txt")
+}
+
+// Cada dibujo del widget trae un botón + distinto, que vale una sola vez:
+// si iOS repite el mismo toque, no se cuenta dos veces
+function toqueNuevo(toque) {
+  const fm = FileManager.local()
+  if (fm.fileExists(rutaSnack()) && fm.readString(rutaSnack()) === toque) return false
+  fm.writeString(rutaSnack(), toque)
+  return true
 }
 
 // ---------- Estado para mostrar ----------
@@ -520,11 +566,34 @@ function ponerPregunta(f, g) {
   boton("No", "fondo1", color("texto"), "Cancelar", "no")
 }
 
-function ponerFila(donde, g) {
+// Contador de snacks de hoy. El enlace va solo en el botón +
+function ponerSnacks(donde, snacks, alto) {
+  const f = donde.addStack()
+  f.centerAlignContent()
+  f.setPadding(alto, 8, alto, 8)
+  f.spacing = 6
+  f.addText("🦴").font = Font.systemFont(13)
+  ponerTexto(f, "Snacks hoy", Font.semiboldSystemFont(13), "texto")
+  f.addSpacer()
+  ponerTexto(f, String(snacks), Font.boldSystemFont(15), "acento")
+  const b = f.addStack()
+  b.size = new Size(40, 22)
+  b.centerAlignContent()
+  b.cornerRadius = 11
+  b.backgroundColor = color("acento")
+  if (typeof b.setAction === "function") b.setAction("Sumar snack", { id: "snack:" + UUID.string() })
+  else b.url = enlace("snack")
+  const t = b.addText("+")
+  t.font = Font.boldSystemFont(16)
+  t.lineLimit = 1
+  t.textColor = Color.dynamic(new Color("#FFFFFF"), new Color("#1E1611"))
+}
+
+function ponerFila(donde, g, alto) {
   const e = g.estado
   const f = donde.addStack()
   f.centerAlignContent()
-  f.setPadding(5, 8, 5, 8)
+  f.setPadding(alto, 8, alto, 8)
   f.cornerRadius = 10
   f.spacing = 6
   const registrable = g.cfg.tipo === "comida" && (e.clase === "pendiente" || e.clase === "alerta")
@@ -572,7 +641,7 @@ function resumen(items) {
   return comidas.some(g => g.estado.clase === "listo") ? "Pancita llena" : ""
 }
 
-function armarWidget(grupos, familia) {
+function armarWidget(grupos, familia, snacks) {
   const items = visibles(grupos)
   const w = new ListWidget()
   ponerFondo(w)
@@ -589,6 +658,7 @@ function armarWidget(grupos, familia) {
       const e = g.estado
       ponerTexto(w, g.nombre + " " + e.texto, Font.mediumSystemFont(11), e.clase === "pendiente" ? "acento" : e.clase)
     })
+    ponerTexto(w, "🦴 Snacks hoy: " + snacks, Font.mediumSystemFont(11), "suave")
     return w
   }
 
@@ -642,7 +712,10 @@ function armarWidget(grupos, familia) {
     ponerTexto(filas, "Nada que recordar todavía", Font.semiboldSystemFont(13), "texto")
     ponerTexto(filas, "Toca + Agregar para partir", Font.systemFont(12), "suave")
   }
-  items.slice(0, max).forEach(g => ponerFila(filas, g))
+  // Con el widget mediano lleno, las filas se aprietan para que quepan los snacks
+  const alto = familia !== "large" && items.length >= max ? 3 : 5
+  items.slice(0, max).forEach(g => ponerFila(filas, g, alto))
+  ponerSnacks(filas, snacks, alto === 3 ? 1 : 3)
   return w
 }
 
@@ -947,6 +1020,11 @@ async function avisarComida(lista, id) {
   }
 }
 
+async function darSnack(lista) {
+  await sumarSnack(lista)
+  await avisar("Snack sumado 🦴", "Snacks de hoy: " + await contarSnacks(lista))
+}
+
 async function marcarCuidado(lista, g) {
   const ahora = new Date()
   const cuando = await elegir("¿Cuándo se hizo?", g.nombre, [
@@ -1061,16 +1139,18 @@ async function menu(lista) {
   const opciones = items.map(g => ({
     t: TIPOS[g.cfg.tipo].icono + " " + g.nombre + ": " + g.estado.texto, v: g.id
   }))
+  opciones.push({ t: "🦴 Sumar un snack (hoy: " + await contarSnacks(lista) + ")", v: "+snack" })
   opciones.push({ t: "➕ Agregar", v: "+agregar" })
   opciones.push({ t: "🏥 Veterinarias cerca", v: "+vet" })
   opciones.push({ t: "⚙️ Ajustes", v: "+ajustes" })
   opciones.push({ t: "👀 Ver el widget", v: "+ver" })
   const que = await elegir("🐶 " + MASCOTA, resumen(items), opciones)
   if (!que) return
-  if (que === "+agregar") await agregar(lista)
+  if (que === "+snack") await darSnack(lista)
+  else if (que === "+agregar") await agregar(lista)
   else if (que === "+vet") await buscarVeterinaria()
   else if (que === "+ajustes") await ajustes()
-  else if (que === "+ver") await armarWidget(await cargar(lista), "medium").presentMedium()
+  else if (que === "+ver") await armarWidget(await cargar(lista), "medium", await contarSnacks(lista)).presentMedium()
   else await menuItem(lista, que)
 }
 
@@ -1084,6 +1164,7 @@ async function enWidget() {
   const lista = await buscarLista()
   let grupos = await cargar(lista)
   const toque = accion ? String(accion.id) : ""
+  if (toque.startsWith("snack:") && toqueNuevo(toque)) await sumarSnack(lista)
   if (toque === "no") pedirConfirmar(null)
   if (toque.startsWith("dar:")) pedirConfirmar(toque.slice(4))
   if (toque.startsWith("si:")) {
@@ -1104,7 +1185,7 @@ async function enWidget() {
   } catch (e) {
     console.error(e)
   }
-  return armarWidget(grupos, config.widgetFamily)
+  return armarWidget(grupos, config.widgetFamily, await contarSnacks(lista))
 }
 
 async function enApp() {
@@ -1115,6 +1196,7 @@ async function enApp() {
   if (q.accion === "dar") await confirmarComida(lista, q.id)
   else if (q.accion === "avisar") await avisarComida(lista, q.id)
   else if (q.accion === "item") await menuItem(lista, q.id)
+  else if (q.accion === "snack") await darSnack(lista)
   else if (q.accion === "agregar") await agregar(lista)
   else await menu(lista)
   await programarAvisos(await cargar(lista))
