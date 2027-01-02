@@ -192,7 +192,7 @@ async function leerGrupos(lista) {
     if (!mapa[id]) mapa[id] = { id: id, pendientes: [], hechos: [], ultimo: null }
     return mapa[id]
   }
-  const aparte = r => r.title.startsWith("PRUEBA") || leerCfg(r).snack
+  const aparte = r => r.title.startsWith("PRUEBA") || leerCfg(r).snack || leerCfg(r).cepillado
   for (const r of pendientes) {
     if (!aparte(r)) grupo(leerCfg(r).id).pendientes.push(r)
   }
@@ -287,36 +287,55 @@ function deshacer(g) {
   g.ultimo.save()
 }
 
-// ---------- Snacks ----------
+// ---------- Snacks y cepillado ----------
 
-// Cada snack es su propio recordatorio ya completado. Así, si los dos iPhone suman
-// sin haberse sincronizado, ninguno pisa al otro y se cuentan los dos.
-async function leerSnacks(lista) {
+// Cada snack o cepillado es su propio recordatorio ya completado. Así, si los dos iPhone
+// marcan sin haberse sincronizado, ninguno pisa al otro. "clase" es "snack" o "cepillado"
+async function leerMarcas(lista, clase) {
   const ahora = new Date()
   const hechos = await Reminder.completedBetween(sumar(ahora, -60, "dia"), sumar(ahora, 1, "dia"), [lista])
-  return hechos.filter(r => leerCfg(r).snack)
+  return hechos.filter(r => leerCfg(r)[clase])
 }
 
-async function contarSnacks(lista) {
+async function marcasDeHoy(lista, clase) {
   const hoy = +diaMoka(new Date())
-  return (await leerSnacks(lista)).filter(r => +diaMoka(fechaHecho(r, leerCfg(r))) === hoy).length
+  return (await leerMarcas(lista, clase)).filter(r => +diaMoka(fechaHecho(r, leerCfg(r))) === hoy)
 }
 
-async function sumarSnack(lista) {
+async function agregarMarca(lista, clase, titulo, nota) {
   const ahora = new Date()
-  // Solo importa el número de hoy: se borran los de antes de ayer para no llenar la lista
+  // Solo importa lo de hoy: se borran las de antes de ayer para no llenar la lista
   const ayer = sumar(diaMoka(ahora), -1, "dia")
-  for (const r of await leerSnacks(lista)) {
+  for (const r of await leerMarcas(lista, clase)) {
     if (diaMoka(fechaHecho(r, leerCfg(r))) < ayer) r.remove()
   }
   // "baja" hace que un iPhone con la versión anterior lo ignore en vez de mostrarlo
-  const cfg = { id: "snack", tipo: "otro", cada: 0, unidad: "dia", snack: true, baja: true, hecho: ahora.toISOString() }
+  const cfg = { id: clase, tipo: "otro", cada: 0, unidad: "dia", [clase]: true, baja: true, hecho: ahora.toISOString() }
   const r = new Reminder()
   r.calendar = lista
-  r.title = "Snack"
-  r.notes = "Snack contado por el widget\n#moka " + JSON.stringify(cfg)
+  r.title = titulo
+  r.notes = nota + "\n#moka " + JSON.stringify(cfg)
   r.isCompleted = true
   r.save()
+}
+
+async function contarSnacks(lista) {
+  return (await marcasDeHoy(lista, "snack")).length
+}
+
+async function sumarSnack(lista) {
+  await agregarMarca(lista, "snack", "Snack", "Snack contado por el widget")
+}
+
+async function estaCepillada(lista) {
+  return (await marcasDeHoy(lista, "cepillado")).length > 0
+}
+
+// Repetir el mismo toque no cambia nada: pide un estado, no "lo contrario"
+async function ponerCepillado(lista, listo) {
+  const hoy = await marcasDeHoy(lista, "cepillado")
+  if (!listo) hoy.forEach(r => r.remove())
+  else if (!hoy.length) await agregarMarca(lista, "cepillado", "Cepillado", "Cepillado marcado en el widget")
 }
 
 function rutaSnack() {
@@ -589,6 +608,27 @@ function ponerSnacks(donde, snacks, alto) {
   t.textColor = Color.dynamic(new Color("#FFFFFF"), new Color("#1E1611"))
 }
 
+// Cepillado de hoy: apagado si falta, con borde verde si ya está. Otro toque lo desmarca
+function ponerCepillo(donde, cepillada) {
+  const b = donde.addStack()
+  b.size = new Size(24, 24)
+  b.centerAlignContent()
+  b.cornerRadius = 12
+  b.backgroundColor = color(cepillada ? "fondo1" : "boton")
+  if (cepillada) {
+    b.borderWidth = 2
+    b.borderColor = color("listo")
+  }
+  if (typeof b.setAction === "function") {
+    b.setAction(cepillada ? "Desmarcar cepillado" : "Marcar cepillado", { id: cepillada ? "cepillo:no" : "cepillo:si" })
+  } else b.url = enlace("cepillo")
+  const t = b.addText("🪮")
+  t.font = Font.systemFont(12)
+  t.lineLimit = 1
+  t.minimumScaleFactor = 0.7
+  t.textOpacity = cepillada ? 1 : 0.4
+}
+
 function ponerFila(donde, g, alto) {
   const e = g.estado
   const f = donde.addStack()
@@ -641,7 +681,7 @@ function resumen(items) {
   return comidas.some(g => g.estado.clase === "listo") ? "Pancita llena" : ""
 }
 
-function armarWidget(grupos, familia, snacks) {
+function armarWidget(grupos, familia, snacks, cepillada) {
   const items = visibles(grupos)
   const w = new ListWidget()
   ponerFondo(w)
@@ -666,11 +706,11 @@ function armarWidget(grupos, familia, snacks) {
   w.setPadding(12, 12, 12, 10)
   const cuerpo = w.addStack()
   cuerpo.centerAlignContent()
-  cuerpo.spacing = 10
+  cuerpo.spacing = 8
 
   const lado = cuerpo.addStack()
   lado.layoutVertically()
-  lado.size = new Size(96, 0)
+  lado.size = new Size(104, 0)
   lado.spacing = 4
   const centrar = poner => {
     const s = lado.addStack()
@@ -687,8 +727,8 @@ function armarWidget(grupos, familia, snacks) {
   if (frase) centrar(s => ponerTexto(s, frase, Font.systemFont(10), "suave"))
   // Ancho fijo y una sola línea para que el texto no se corte
   const botones = lado.addStack()
-  botones.spacing = 4
-  const boton = (texto, ancho, accion) => {
+  botones.spacing = 3
+  const boton = (texto, ancho, accion, letra) => {
     const b = botones.addStack()
     b.size = new Size(ancho, 24)
     b.centerAlignContent()
@@ -697,20 +737,21 @@ function armarWidget(grupos, familia, snacks) {
     if (accion === "vet" && typeof b.setAction === "function") b.setAction("Veterinarias", { id: "vet" })
     else b.url = enlace(accion)
     const t = b.addText(texto)
-    t.font = Font.boldSystemFont(11)
+    t.font = Font.boldSystemFont(letra)
     t.lineLimit = 1
     t.minimumScaleFactor = 0.7
     t.textColor = Color.dynamic(new Color("#FFFFFF"), new Color("#1E1611"))
   }
-  boton("+ Agregar", 66, "agregar")
-  boton("🏥", 26, "vet")
+  boton("Agregar", 50, "agregar", 10)
+  boton("🏥", 24, "vet", 11)
+  ponerCepillo(botones, cepillada)
 
   const filas = cuerpo.addStack()
   filas.layoutVertically()
   filas.spacing = 3
   if (items.length === 0) {
     ponerTexto(filas, "Nada que recordar todavía", Font.semiboldSystemFont(13), "texto")
-    ponerTexto(filas, "Toca + Agregar para partir", Font.systemFont(12), "suave")
+    ponerTexto(filas, "Toca Agregar para partir", Font.systemFont(12), "suave")
   }
   // Con el widget mediano lleno, las filas se aprietan para que quepan los snacks
   const alto = familia !== "large" && items.length >= max ? 3 : 5
@@ -1025,6 +1066,12 @@ async function darSnack(lista) {
   await avisar("Snack sumado 🦴", "Snacks de hoy: " + await contarSnacks(lista))
 }
 
+async function cambiarCepillado(lista) {
+  const listo = !await estaCepillada(lista)
+  await ponerCepillado(lista, listo)
+  await avisar(listo ? "Cepillado marcado 🪮" : "Cepillado desmarcado", listo ? "Se reinicia a las 4 AM." : "Hoy vuelve a quedar pendiente.")
+}
+
 async function marcarCuidado(lista, g) {
   const ahora = new Date()
   const cuando = await elegir("¿Cuándo se hizo?", g.nombre, [
@@ -1140,6 +1187,7 @@ async function menu(lista) {
     t: TIPOS[g.cfg.tipo].icono + " " + g.nombre + ": " + g.estado.texto, v: g.id
   }))
   opciones.push({ t: "🦴 Sumar un snack (hoy: " + await contarSnacks(lista) + ")", v: "+snack" })
+  opciones.push({ t: await estaCepillada(lista) ? "🪮 Desmarcar cepillado de hoy" : "🪮 Marcar cepillado de hoy", v: "+cepillo" })
   opciones.push({ t: "➕ Agregar", v: "+agregar" })
   opciones.push({ t: "🏥 Veterinarias cerca", v: "+vet" })
   opciones.push({ t: "⚙️ Ajustes", v: "+ajustes" })
@@ -1147,10 +1195,11 @@ async function menu(lista) {
   const que = await elegir("🐶 " + MASCOTA, resumen(items), opciones)
   if (!que) return
   if (que === "+snack") await darSnack(lista)
+  else if (que === "+cepillo") await cambiarCepillado(lista)
   else if (que === "+agregar") await agregar(lista)
   else if (que === "+vet") await buscarVeterinaria()
   else if (que === "+ajustes") await ajustes()
-  else if (que === "+ver") await armarWidget(await cargar(lista), "medium", await contarSnacks(lista)).presentMedium()
+  else if (que === "+ver") await armarWidget(await cargar(lista), "medium", await contarSnacks(lista), await estaCepillada(lista)).presentMedium()
   else await menuItem(lista, que)
 }
 
@@ -1165,6 +1214,7 @@ async function enWidget() {
   let grupos = await cargar(lista)
   const toque = accion ? String(accion.id) : ""
   if (toque.startsWith("snack:") && toqueNuevo(toque)) await sumarSnack(lista)
+  if (toque.startsWith("cepillo:")) await ponerCepillado(lista, toque === "cepillo:si")
   if (toque === "no") pedirConfirmar(null)
   if (toque.startsWith("dar:")) pedirConfirmar(toque.slice(4))
   if (toque.startsWith("si:")) {
@@ -1185,7 +1235,7 @@ async function enWidget() {
   } catch (e) {
     console.error(e)
   }
-  return armarWidget(grupos, config.widgetFamily, await contarSnacks(lista))
+  return armarWidget(grupos, config.widgetFamily, await contarSnacks(lista), await estaCepillada(lista))
 }
 
 async function enApp() {
@@ -1197,6 +1247,7 @@ async function enApp() {
   else if (q.accion === "avisar") await avisarComida(lista, q.id)
   else if (q.accion === "item") await menuItem(lista, q.id)
   else if (q.accion === "snack") await darSnack(lista)
+  else if (q.accion === "cepillo") await cambiarCepillado(lista)
   else if (q.accion === "agregar") await agregar(lista)
   else await menu(lista)
   await programarAvisos(await cargar(lista))
