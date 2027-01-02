@@ -18,7 +18,11 @@ const TEMA = {
   acento: ["#A9602B", "#E5A266"], // manchas caramelo
   boton: ["#E9DDF3", "#54435F"], // polerón lila
   alerta: ["#B3261E", "#FF8A80"],
-  listo: ["#2F7462", "#8FD3BF"] // arnés menta
+  listo: ["#2F7462", "#8FD3BF"], // arnés menta
+  // El 🪮 es gris oscuro: su botón es claro también en modo oscuro
+  cepilloFalta: ["#E9DDF3", "#B5A3C7"],
+  cepilloListo: ["#BFF0E0", "#D2F7EB"],
+  cepilloBorde: ["#1E9E77", "#2FBF92"]
 }
 
 const TIPOS = {
@@ -608,16 +612,16 @@ function ponerSnacks(donde, snacks, alto) {
   t.textColor = Color.dynamic(new Color("#FFFFFF"), new Color("#1E1611"))
 }
 
-// Cepillado de hoy: apagado si falta, con borde verde si ya está. Otro toque lo desmarca
+// Cepillado de hoy: lila y apagado si falta, verde claro con borde si ya está. Otro toque lo desmarca
 function ponerCepillo(donde, cepillada) {
   const b = donde.addStack()
   b.size = new Size(24, 24)
   b.centerAlignContent()
   b.cornerRadius = 12
-  b.backgroundColor = color(cepillada ? "fondo1" : "boton")
+  b.backgroundColor = color(cepillada ? "cepilloListo" : "cepilloFalta")
   if (cepillada) {
     b.borderWidth = 2
-    b.borderColor = color("listo")
+    b.borderColor = color("cepilloBorde")
   }
   if (typeof b.setAction === "function") {
     b.setAction(cepillada ? "Desmarcar cepillado" : "Marcar cepillado", { id: cepillada ? "cepillo:no" : "cepillo:si" })
@@ -626,7 +630,7 @@ function ponerCepillo(donde, cepillada) {
   t.font = Font.systemFont(12)
   t.lineLimit = 1
   t.minimumScaleFactor = 0.7
-  t.textOpacity = cepillada ? 1 : 0.4
+  t.textOpacity = cepillada ? 1 : 0.5
 }
 
 function ponerFila(donde, g, alto) {
